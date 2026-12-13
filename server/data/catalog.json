@@ -1,0 +1,12 @@
+{
+  "chats": [
+    { "title": "Новости сети", "tier": "standard", "category": "news", "description": "Общие новости каналов", "approved": true },
+    { "title": "Техподдержка", "tier": "standard", "category": "support", "description": "Канал обращений пользователей", "approved": true },
+    { "title": "Объявления", "tier": "standard", "category": "general", "description": "", "approved": true },
+    { "title": "Внутренние вопросы", "tier": "admin", "category": "admin", "description": "Только для администрации", "approved": true }
+  ],
+  "users": [
+    { "login": "admin", "password": "admin123", "role": "admin", "display_name": "Администратор" },
+    { "login": "user1", "password": "user123", "role": "user", "display_name": "Пользователь 1" }
+  ]
+}
