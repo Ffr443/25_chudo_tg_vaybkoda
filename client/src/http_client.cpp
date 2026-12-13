@@ -1,6 +1,7 @@
 #include "http_client.h"
 
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -25,8 +26,18 @@ namespace minitg {
 static void split_status(HttpResponse& res, const std::string& raw) {
     size_t nl = raw.find_last_of('\n');
     if (nl != std::string::npos) {
-        try { res.status = std::stol(raw.substr(nl + 1)); } catch (...) {}
-        res.body = raw.substr(0, nl);
+        // Статус может идти с \r (curl -w "\r\n%{http_code}" или CRLF-перенос):
+        // обрезаем хвостовые пробельные символы перед разбором числа.
+        std::string tail = raw.substr(nl + 1);
+        while (!tail.empty() && (tail.back() == '\r' || tail.back() == ' '))
+            tail.pop_back();
+        try { res.status = std::stol(tail); } catch (...) {}
+        // Если тело само кончалось переводом строки (JSON с \n), find_last_of
+        // нашёл НЕ статусную строку: проверяем, что хвост — число.
+        bool numeric = !tail.empty();
+        for (char ch : tail) if (ch < '0' || ch > '9') { numeric = false; break; }
+        if (numeric) res.body = raw.substr(0, nl);
+        else res.body = raw;
     } else {
         res.body = raw;
     }
@@ -48,9 +59,16 @@ static HttpResponse run_curl_win(const std::string& method, const std::string& u
         cmd += " -H \"" + k + ": " + v + "\"";
     std::string tmp_path;
     if (!body.empty()) {
+        // Уникальное имя: два параллельных запроса не должны перезаписывать
+        // общий временный файл.
         char tmp[MAX_PATH];
         GetTempPathA(MAX_PATH, tmp);
-        tmp_path = std::string(tmp) + "minitg_body.json";
+        char uniq[MAX_PATH];
+        if (GetTempFileNameA(tmp, "mtg", 0, uniq))
+            tmp_path = uniq;
+        else
+            tmp_path = std::string(tmp) + "minitg_body_" +
+                       std::to_string(GetTickCount64()) + ".json";
         FILE* f = fopen(tmp_path.c_str(), "wb");
         if (f) { fwrite(body.data(), 1, body.size(), f); fclose(f); }
         cmd += " --data-binary @\"" + tmp_path + "\" -H \"Content-Type: application/json\"";
@@ -79,10 +97,23 @@ static HttpResponse run_curl_win(const std::string& method, const std::string& u
         CloseHandle(hOutW);
         std::string out;
         char buf[4096];
-        DWORD read = 0;
-        while (ReadFile(hOutR, buf, sizeof(buf), &read, nullptr) && read > 0)
-            out.append(buf, read);
+        DWORD rd = 0;
+        // Читать нужно ПОКА ReadFile возвращает TRUE: FALSE может быть
+        // временной ошибкой, а не концом ответа. Прерывание по !ok без
+        // этого давало обрезанное тело и битую кириллицу.
+        while (ReadFile(hOutR, buf, sizeof(buf), &rd, nullptr)) {
+            if (rd == 0) break;
+            out.append(buf, rd);
+        }
         WaitForSingleObject(pi.hProcess, INFINITE);
+        // Процесс завершился, но в буфере pipe могли остаться байты —
+        // вычитаем остаток до пустого чтения / разрыва канала.
+        while (PeekNamedPipe(hOutR, nullptr, 0, nullptr, &rd, nullptr) && rd > 0) {
+            if (ReadFile(hOutR, buf, sizeof(buf), &rd, nullptr) && rd > 0)
+                out.append(buf, rd);
+            else
+                break;
+        }
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
         CloseHandle(hOutR);
@@ -155,18 +186,31 @@ static HttpResponse run_curl_posix(const std::string& method, const std::string&
     }
     close(in_pipe[1]);
 
+    // Сначала закрываем вход и дожидаемся завершения curl: параллельные
+    // запросы из нескольких потоков при активном чтении/записи в один
+    // момент времени исключаются, гонки с SIGPIPE между потоками нет.
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+
     std::string out;
     char buf[4096];
+    // Читаем до EOF. Ошибки EINTR/EAGAIN — продолжение ожидания (poll),
+    // а не конец ответа; иначе обрыв pipe даёт битую кириллицу в теле.
     while (true) {
         struct pollfd pfd{out_pipe[0], POLLIN, 0};
-        poll(&pfd, 1, 15000);
+        int pr = poll(&pfd, 1, 30000);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) break; // таймаут: данные не приходят
         ssize_t n = read(out_pipe[0], buf, sizeof(buf));
-        if (n > 0) out.append(buf, static_cast<size_t>(n));
-        else break;
+        if (n > 0) { out.append(buf, static_cast<size_t>(n)); continue; }
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+            continue;
+        break; // n == 0 -> EOF
     }
     close(out_pipe[0]);
-    int st = 0;
-    waitpid(pid, &st, 0);
 
     split_status(res, out);
     return res;

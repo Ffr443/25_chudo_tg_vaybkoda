@@ -73,26 +73,39 @@ static std::string fmt_time(double ts) {
 
 // Фоновый поллер: каждые 2 секунды тянет новые сообщения по всем чатам
 // (аналог SSE /api/stream без зависимости от long-poll транспорта).
+// last_ids — снимок на вход: поллер ведёт СОБСТВЕННУЮ карту последних id,
+// иначе он гоняется с главным потоком за общую map (data race -> UB/битые
+// ответы). Дубликаты при пересечении нестрашны: выводим только id > нашего.
 static void poller(ApiClient& api, std::vector<ChatInfo> chats,
-                   std::mutex& mtx, std::map<int64_t, int64_t>& last_ids,
+                   std::mutex& out_mtx,
                    bool& have_selection, int64_t& selected_chat) {
+    std::map<int64_t, int64_t> seen; // chat_id -> max показанный id
     while (!g_stop) {
-        std::this_thread::sleep_for(std::chrono::seconds(2));
+        for (int i = 0; i < 20 && !g_stop; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (g_stop) break;
         for (const auto& c : chats) {
+            if (g_stop) break;
             std::string err;
-            std::lock_guard<std::mutex> lk(mtx);
-            int64_t after = last_ids.count(c.id) ? last_ids[c.id] : 0;
+            int64_t after = seen.count(c.id) ? seen[c.id] : 0;
             auto msgs = api.fetch_messages(c.id, after, err);
             if (!msgs) continue;
-            bool is_open = have_selection && selected_chat == c.id;
+            bool is_open;
+            {
+                // Единственное общее состояние с main — флаг выбора; читаем
+                // под мьютексом вывода (main держит его при изменении выбора).
+                std::lock_guard<std::mutex> lk(out_mtx);
+                is_open = have_selection && selected_chat == c.id;
+            }
             for (const auto& m : *msgs) {
-                last_ids[c.id] = m.id;
-                if (is_open) {
-                    OUT_STREAM << "\r[" << fmt_time(m.ts) << "] " << m.author
-                               << ": " << m.text << "\n> ";
-                } else {
-                    OUT_STREAM << "\r* Новый сигнал в \"" << c.title << "\"\n> ";
-                }
+                if (m.id <= seen[c.id]) continue;
+                seen[c.id] = m.id;
+                std::lock_guard<std::mutex> lk(out_mtx);
+                if (is_open)
+                    OUT_STREAM << "\n[" << fmt_time(m.ts) << "] " << m.author
+                               << ": " << m.text << "\n";
+                else
+                    OUT_STREAM << "\n* Новый сигнал в \"" << c.title << "\"\n";
                 flush_out();
             }
         }
@@ -141,28 +154,41 @@ int main(int argc, char** argv) {
         OUT_STREAM << "  " << (i + 1) << ". " << chats[i].title
                   << (chats[i].tier == "admin" ? " [админ]" : "") << "\n";
 
-    std::mutex mtx;
-    std::map<int64_t, int64_t> last_ids;
+    std::mutex out_mtx; // защищает консольный вывод + выбор чата
     bool have_selection = false;
     int64_t selected_chat = 0;
 
-    std::thread th(poller, std::ref(api), chats, std::ref(mtx),
-                   std::ref(last_ids), std::ref(have_selection), std::ref(selected_chat));
+    // Поллер запускаем ПОСЛЕ первого открытия чата (см. команду выбора):
+    // иначе он с самого начала выводит новые сообщения и печатает подсказку
+    // "> " вразнобой с getline-циклом. До этого момента история обновляется
+    // вручную/при открытии чата.
+    std::thread th;
+    bool poller_started = false;
 
     std::string line;
+    // Пока поллер не запущен — печатаем приглашение сами. После запуска
+    // потока — только под out_mtx, иначе вывод поллера и "> " перемешиваются.
+    auto show_prompt = [&]() {
+        if (poller_started) {
+            std::lock_guard<std::mutex> lk(out_mtx);
+            OUT_STREAM << "> "; flush_out();
+        } else {
+            OUT_STREAM << "> "; flush_out();
+        }
+    };
     OUT_STREAM << "\nКоманды: <номер> — открыть чат, s <текст> — отправить,"
-              << " r — обновить список чатов";
+                  " r — обновить список чатов";
     if (is_admin && !admin_key.empty())
         OUT_STREAM << ", ac <название> — создать чат, ap <id> 0/1 — утвердить/запретить,"
-                     " au <login> <pass> <role> — создать юзера, ag <login> <chat_id> — доступ";
+                      " au <login> <pass> <role> — создать юзера, ag <login> <chat_id> — доступ";
     OUT_STREAM << ", q — выход\n\n";
-
-    while (!g_stop && (OUT_STREAM << "> ", flush_out(), true) && std::getline(std::cin, line)) {
-        if (line.empty()) continue;
+    show_prompt();
+    while (!g_stop && std::getline(std::cin, line)) {
+        if (line.empty()) { show_prompt(); continue; }
         if (line == "q" || line == "quit") break;
 
         if (line == "r") {
-            std::lock_guard<std::mutex> lk(mtx);
+            std::lock_guard<std::mutex> lk(out_mtx);
             auto c2 = api.fetch_chats(err);
             if (c2) {
                 chats = *c2;
@@ -170,6 +196,7 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < chats.size(); ++i)
                     OUT_STREAM << "  " << (i + 1) << ". " << chats[i].title << "\n";
             } else std::cerr << err << "\n";
+            show_prompt();
             continue;
         }
 
@@ -207,28 +234,32 @@ int main(int argc, char** argv) {
         if (line.rfind("s ", 0) == 0) {
             if (!have_selection) { std::cerr << "Сначала откройте чат (номер).\n"; continue; }
             std::string text = line.substr(2);
-            std::lock_guard<std::mutex> lk(mtx);
+            std::lock_guard<std::mutex> lk(out_mtx);
             if (!api.send_message(selected_chat, text, err))
                 std::cerr << "Не отправлено: " << err << "\n";
-            else
-                last_ids[selected_chat] += 0; // поллер подхватит сам
             continue;
         }
 
         try {
             size_t idx = std::stoul(line) - 1;
             if (idx >= chats.size()) { std::cerr << "Нет такого чата.\n"; continue; }
-            std::lock_guard<std::mutex> lk(mtx);
-            selected_chat = chats[idx].id;
-            have_selection = true;
-            OUT_STREAM << "--- " << chats[idx].title << " ---\n";
-            auto msgs = api.fetch_messages(selected_chat, 0, err);
-            if (msgs) {
-                for (const auto& m : *msgs)
-                    OUT_STREAM << "[" << fmt_time(m.ts) << "] " << m.author
-                              << ": " << m.text << "\n";
-                if (!msgs->empty()) last_ids[selected_chat] = msgs->back().id;
-            } else std::cerr << err << "\n";
+            {
+                std::lock_guard<std::mutex> lk(out_mtx);
+                selected_chat = chats[idx].id;
+                have_selection = true;
+                OUT_STREAM << "--- " << chats[idx].title << " ---\n";
+                auto msgs = api.fetch_messages(selected_chat, 0, err);
+                if (msgs) {
+                    for (const auto& m : *msgs)
+                        OUT_STREAM << "[" << fmt_time(m.ts) << "] " << m.author
+                                  << ": " << m.text << "\n";
+                } else std::cerr << err << "\n";
+            }
+            if (!poller_started) {
+                poller_started = true;
+                th = std::thread(poller, std::ref(api), chats, std::ref(out_mtx),
+                                 std::ref(have_selection), std::ref(selected_chat));
+            }
         } catch (...) {
             std::cerr << "Неизвестная команда.\n";
         }
